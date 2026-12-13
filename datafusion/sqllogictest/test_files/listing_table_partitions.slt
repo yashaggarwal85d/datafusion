@@ -403,6 +403,17 @@ select a, p from null_part_write order by a;
 statement ok
 set datafusion.execution.listing_table_hive_default_partition_name = '__HIVE_DEFAULT_PARTITION__';
 
+# A NULL partition value is written to the null partition and read back as NULL.
+query I
+insert into null_part_write values (3, NULL);
+----
+1
+
+query IT
+select a, p from null_part_write where a = 3;
+----
+3 NULL
+
 # A root filename cannot supply an integer partition value, so the stray
 # year=2025.parquet below is skipped instead of being cast to INT.
 query I

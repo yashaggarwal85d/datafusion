@@ -29,12 +29,43 @@ select * from validate_partitioned_parquet order by col1, col2;
 1 Foo
 2 Bar
 
-# Reject NULL partition values instead of writing them into the zero partition.
+# NULL partition values are written to the null partition directory.
 statement ok
 CREATE TABLE nullable_partition_source (id INT, p INT) AS VALUES (1, NULL), (2, 0);
 
-statement error DataFusion error: Execution error: NULL values are not supported for partition column 'p'
+query I
 COPY nullable_partition_source TO 'test_files/scratch/copy/null_partition/' STORED AS PARQUET PARTITIONED BY (p);
+----
+2
+
+statement ok
+CREATE EXTERNAL TABLE validate_null_partition (id INT, p INT)
+STORED AS PARQUET LOCATION 'test_files/scratch/copy/null_partition/' PARTITIONED BY (p);
+
+query II
+SELECT id, p FROM validate_null_partition ORDER BY id;
+----
+1 NULL
+2 0
+
+statement ok
+CREATE EXTERNAL TABLE validate_null_partition_dir STORED AS PARQUET
+LOCATION 'test_files/scratch/copy/null_partition/p=__HIVE_DEFAULT_PARTITION__/';
+
+query I
+SELECT * FROM validate_null_partition_dir;
+----
+1
+
+# With the null partition name disabled, NULL partition values are rejected.
+statement ok
+set datafusion.execution.listing_table_hive_default_partition_name = '';
+
+statement error DataFusion error: Execution error: NULL values are not supported for partition column 'p'
+COPY nullable_partition_source TO 'test_files/scratch/copy/null_partition_disabled/' STORED AS PARQUET PARTITIONED BY (p);
+
+statement ok
+set datafusion.execution.listing_table_hive_default_partition_name = '__HIVE_DEFAULT_PARTITION__';
 
 # Nullable partition columns still work when the copied rows contain no NULLs.
 query I

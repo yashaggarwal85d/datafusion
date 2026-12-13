@@ -398,7 +398,7 @@ pub struct FileMetadata {
 fn compute_partition_keys_by_row<'a>(
     rb: &'a RecordBatch,
     partition_by: &'a [(String, DataType)],
-    null_partition_name: &str,
+    null_partition_name: &'a str,
 ) -> Result<Vec<Vec<Cow<'a, str>>>> {
     let mut all_partition_values = Vec::with_capacity(partition_by.len());
 
@@ -418,7 +418,8 @@ fn compute_partition_keys_by_row<'a>(
             "PartitionBy Column {} does not exist in source data! Got schema {schema}.",
             col
         ))?;
-        if col_array.logical_null_count() > 0 {
+        let nulls = col_array.logical_nulls().filter(|n| n.null_count() > 0);
+        if nulls.is_some() && null_partition_name.is_empty() {
             return exec_err!(
                 "NULL values are not supported for partition column '{col}'"
             );
@@ -565,13 +566,15 @@ fn compute_partition_keys_by_row<'a>(
             }
         }
 
-        if !null_partition_name.is_empty()
-            && partition_values.iter().any(|v| v == null_partition_name)
-        {
-            return exec_err!(
-                "Cannot write value '{null_partition_name}' for partition column '{col}': \
-                 it is the null partition name and would be read back as NULL"
-            );
+        for (i, value) in partition_values.iter_mut().enumerate() {
+            if nulls.as_ref().is_some_and(|n| n.is_null(i)) {
+                *value = Cow::Borrowed(null_partition_name);
+            } else if !null_partition_name.is_empty() && value == null_partition_name {
+                return exec_err!(
+                    "Cannot write value '{null_partition_name}' for partition column '{col}': \
+                     it is the null partition name and would be read back as NULL"
+                );
+            }
         }
 
         all_partition_values.push(partition_values);
@@ -652,7 +655,32 @@ mod tests {
     }
 
     #[test]
-    fn partition_keys_reject_null_values() {
+    fn partition_keys_write_null_values_to_null_partition() {
+        let columns: Vec<(ArrayRef, &str)> = vec![
+            (Arc::new(Int32Array::from(vec![Some(0), None])), "0"),
+            (Arc::new(StringArray::from(vec![Some(""), None])), ""),
+        ];
+        for (column, first) in columns {
+            let partition_by = vec![("p".to_string(), column.data_type().clone())];
+            let batch = partition_batch(column);
+            let keys = compute_partition_keys_by_row(
+                &batch,
+                &partition_by,
+                HIVE_DEFAULT_PARTITION_NAME,
+            )
+            .unwrap();
+            assert_eq!(
+                keys,
+                vec![vec![
+                    Cow::Borrowed(first),
+                    Cow::Borrowed(HIVE_DEFAULT_PARTITION_NAME)
+                ]]
+            );
+        }
+    }
+
+    #[test]
+    fn partition_keys_reject_null_values_when_disabled() {
         let columns: Vec<ArrayRef> = vec![
             Arc::new(Int32Array::from(vec![Some(0), None])),
             Arc::new(StringArray::from(vec![Some(""), None])),
@@ -660,12 +688,8 @@ mod tests {
         for column in columns {
             let partition_by = vec![("p".to_string(), column.data_type().clone())];
             let batch = partition_batch(column);
-            let err = compute_partition_keys_by_row(
-                &batch,
-                &partition_by,
-                HIVE_DEFAULT_PARTITION_NAME,
-            )
-            .unwrap_err();
+            let err =
+                compute_partition_keys_by_row(&batch, &partition_by, "").unwrap_err();
             assert_eq!(
                 err.strip_backtrace(),
                 "Execution error: NULL values are not supported for partition column 'p'"
@@ -696,24 +720,27 @@ mod tests {
     }
 
     #[test]
-    fn partition_keys_reject_dictionary_null_values() {
+    fn partition_keys_write_dictionary_null_values() {
         let column = dictionary_with_null_value();
         let partition_by = vec![("p".to_string(), column.data_type().clone())];
         let batch = partition_batch(Arc::new(column));
-        let err = compute_partition_keys_by_row(
+        let keys = compute_partition_keys_by_row(
             &batch,
             &partition_by,
             HIVE_DEFAULT_PARTITION_NAME,
         )
-        .unwrap_err();
+        .unwrap();
         assert_eq!(
-            err.strip_backtrace(),
-            "Execution error: NULL values are not supported for partition column 'p'"
+            keys,
+            vec![vec![
+                Cow::Borrowed("a"),
+                Cow::Borrowed(HIVE_DEFAULT_PARTITION_NAME)
+            ]]
         );
     }
 
     #[test]
-    fn partition_keys_reject_dictionary_null_keys() {
+    fn partition_keys_write_dictionary_null_keys() {
         let column = DictionaryArray::<Int32Type>::try_new(
             Int32Array::from(vec![Some(0), None]),
             Arc::new(StringArray::from(vec!["a"])),
@@ -721,15 +748,18 @@ mod tests {
         .unwrap();
         let partition_by = vec![("p".to_string(), column.data_type().clone())];
         let batch = partition_batch(Arc::new(column));
-        let err = compute_partition_keys_by_row(
+        let keys = compute_partition_keys_by_row(
             &batch,
             &partition_by,
             HIVE_DEFAULT_PARTITION_NAME,
         )
-        .unwrap_err();
+        .unwrap();
         assert_eq!(
-            err.strip_backtrace(),
-            "Execution error: NULL values are not supported for partition column 'p'"
+            keys,
+            vec![vec![
+                Cow::Borrowed("a"),
+                Cow::Borrowed(HIVE_DEFAULT_PARTITION_NAME)
+            ]]
         );
     }
 
